@@ -1,0 +1,215 @@
+name: Build APK
+on:
+  push:
+    paths: ['.github/workflows/build.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/ernat/reboot app/src/main/res/xml app/src/main/res/values
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.ernat.reboot'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.ernat.reboot'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="Перезагрузка" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".RebootService" android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService"/>
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/service"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources>
+              <string name="desc">Открывает меню питания и нажимает «Перезагрузка».</string>
+          </resources>
+          EOF
+          cat > app/src/main/res/xml/service.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagRetrieveInteractiveWindows"
+              android:canRetrieveWindowContent="true"
+              android:canPerformGestures="true"
+              android:description="@string/desc"/>
+          EOF
+          cat > app/src/main/java/com/ernat/reboot/MainActivity.java <<'EOF'
+          package com.ernat.reboot;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setGravity(Gravity.CENTER);
+                  Button button = new Button(this);
+                  button.setText("Перезагрузить");
+                  button.setTextSize(28);
+                  int size = (int) (260 * getResources().getDisplayMetrics().density);
+                  box.addView(button, new LinearLayout.LayoutParams(size, size));
+                  setContentView(box);
+                  button.setOnClickListener(v -> {
+                      if (RebootService.instance == null) {
+                          Toast.makeText(this, "Включите службу «Перезагрузка»", Toast.LENGTH_LONG).show();
+                          startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                      } else {
+                          RebootService.instance.reboot();
+                      }
+                  });
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/ernat/reboot/RebootService.java <<'EOF'
+          package com.ernat.reboot;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.accessibilityservice.GestureDescription;
+          import android.content.Intent;
+          import android.graphics.Path;
+          import android.graphics.Rect;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.view.accessibility.AccessibilityNodeInfo;
+          import android.view.accessibility.AccessibilityWindowInfo;
+          import android.widget.Toast;
+
+          public class RebootService extends AccessibilityService {
+              static RebootService instance;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private final String[] words = {"перезагрузить", "перезагрузка", "перезапустить",
+                      "перезапуск", "restart", "reboot", "қайта қосу", "қайта жүктеу"};
+              private int tries;
+              private int clicks;
+
+              @Override
+              protected void onServiceConnected() { instance = this; }
+
+              @Override
+              public boolean onUnbind(Intent intent) {
+                  instance = null;
+                  return super.onUnbind(intent);
+              }
+
+              @Override
+              public void onAccessibilityEvent(AccessibilityEvent event) { }
+
+              @Override
+              public void onInterrupt() { }
+
+              void reboot() {
+                  handler.removeCallbacksAndMessages(null);
+                  tries = 0;
+                  clicks = 0;
+                  performGlobalAction(GLOBAL_ACTION_POWER_DIALOG);
+                  handler.postDelayed(this::search, 700);
+              }
+
+              private void search() {
+                  AccessibilityNodeInfo found = null;
+                  for (AccessibilityWindowInfo window : getWindows()) {
+                      AccessibilityNodeInfo root = window.getRoot();
+                      if (root == null || getPackageName().contentEquals(String.valueOf(root.getPackageName()))) continue;
+                      found = find(root);
+                      if (found != null) break;
+                  }
+                  if (found != null) {
+                      click(found);
+                      clicks++;
+                  }
+                  tries++;
+                  if (clicks < 2 && tries < 15) {
+                      handler.postDelayed(this::search, found != null ? 1200 : 300);
+                  } else if (clicks == 0) {
+                      Toast.makeText(this, "Кнопка перезагрузки не найдена", Toast.LENGTH_LONG).show();
+                  }
+              }
+
+              private boolean matches(CharSequence text) {
+                  if (text == null) return false;
+                  String value = text.toString().trim().toLowerCase();
+                  for (String word : words) if (value.startsWith(word)) return true;
+                  return false;
+              }
+
+              private AccessibilityNodeInfo find(AccessibilityNodeInfo node) {
+                  if (matches(node.getText()) || matches(node.getContentDescription())) return node;
+                  for (int i = 0; i < node.getChildCount(); i++) {
+                      AccessibilityNodeInfo child = node.getChild(i);
+                      if (child == null) continue;
+                      AccessibilityNodeInfo result = find(child);
+                      if (result != null) return result;
+                  }
+                  return null;
+              }
+
+              private void click(AccessibilityNodeInfo node) {
+                  for (AccessibilityNodeInfo n = node; n != null; n = n.getParent()) {
+                      if (n.isClickable() && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return;
+                  }
+                  Rect r = new Rect();
+                  node.getBoundsInScreen(r);
+                  Path path = new Path();
+                  path.moveTo(r.centerX(), r.centerY());
+                  dispatchGesture(new GestureDescription.Builder()
+                          .addStroke(new GestureDescription.StrokeDescription(path, 0, 80))
+                          .build(), null, null);
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk reboot.apk
+          gh release create v${{ github.run_number }} reboot.apk --title "Reboot v${{ github.run_number }}" --notes "APK"
